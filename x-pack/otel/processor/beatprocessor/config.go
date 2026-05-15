@@ -5,5 +5,6 @@
 package beatprocessor
 
 type Config struct {
-	Processors []map[string]any `mapstructure:"processors"`
+	Processors  []map[string]any `mapstructure:"processors"`
+	ForceLegacy bool             `mapstructure:"force_legacy"`
 }

@@ -23,7 +23,10 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
+
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/otel/otelmap"
 	"github.com/elastic/beats/v7/libbeat/processors"
 	jsprocessor "github.com/elastic/beats/v7/libbeat/processors/script/javascript/module/processor/registry"
 	cfg "github.com/elastic/elastic-agent-libs/config"
@@ -52,6 +55,13 @@ type addCloudMetadata struct {
 	initDone      chan struct{}
 	metadata      mapstr.M
 	logger        *logp.Logger
+
+	// pdataCache holds a pre-converted pcommon.Map of the cloud metadata so
+	// that EnrichPdataMap can copy fields with no mapstr.M translation in the
+	// hot path. It is built lazily from metadata after init() completes.
+	pdataCacheMu  sync.Mutex
+	pdataCache    pcommon.Map
+	pdataCacheSet bool
 }
 
 type initData struct {
@@ -148,6 +158,55 @@ func (p *addCloudMetadata) Close() error {
 	p.baseCtxCancel()
 	p.initOnce.Do(func() {})
 	return nil
+}
+
+// EnrichPdataMap implements processors.PdataEnricher. It copies the cached
+// cloud enrichment fields directly into dst using pdata-to-pdata value copies
+// with no intermediate mapstr.M or Go map allocation in the hot path.
+//
+// When overwrite=false (the default) only keys absent from dst are written,
+// tested cheaply via keyExists without deserialising dst.
+func (p *addCloudMetadata) EnrichPdataMap(dst pcommon.Map, keyExists func(key string) bool) (bool, error) {
+	meta, err := p.getPdataCache()
+	if err != nil {
+		return true, err
+	}
+	if meta.Len() == 0 {
+		return true, nil
+	}
+	overwrite := p.initData.overwrite
+	// Pure pdata-to-pdata copy: no mapstr.M, no type assertions.
+	meta.Range(func(k string, v pcommon.Value) bool {
+		if overwrite || !keyExists(k) {
+			v.CopyTo(dst.PutEmpty(k))
+		}
+		return true
+	})
+	return true, nil
+}
+
+// getPdataCache returns the cloud metadata as a pcommon.Map, converting from
+// the internal mapstr.M exactly once (cold path) and caching the result for
+// all subsequent hot-path calls.
+func (p *addCloudMetadata) getPdataCache() (pcommon.Map, error) {
+	p.pdataCacheMu.Lock()
+	defer p.pdataCacheMu.Unlock()
+	if p.pdataCacheSet {
+		return p.pdataCache, nil
+	}
+	meta := p.getMeta()
+	if len(meta) == 0 {
+		p.pdataCacheSet = true
+		p.pdataCache = pcommon.NewMap()
+		return p.pdataCache, nil
+	}
+	newMap := pcommon.NewMap()
+	if err := otelmap.FromMapstr(newMap, meta); err != nil {
+		return pcommon.Map{}, fmt.Errorf("converting cloud metadata to pdata: %w", err)
+	}
+	p.pdataCache = newMap
+	p.pdataCacheSet = true
+	return p.pdataCache, nil
 }
 
 func (p *addCloudMetadata) addMeta(event *beat.Event, meta mapstr.M) error {

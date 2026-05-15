@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.opentelemetry.io/collector/component"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/conditions"
 	"github.com/elastic/beats/v7/libbeat/otel/otelmap"
 	"github.com/elastic/beats/v7/libbeat/processors"
 	"github.com/elastic/beats/v7/libbeat/processors/actions/addfields"
@@ -23,20 +25,47 @@ import (
 	"github.com/elastic/elastic-agent-libs/logp"
 	"github.com/elastic/elastic-agent-libs/mapstr"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/processor"
 	"go.uber.org/zap"
 )
 
+// conditionalInner is implemented by WhenProcessor and ClosingWhenProcessor.
+// It exposes the inner processor and its gate condition so beatprocessor can
+// evaluate conditions against the live pdata body without a full AsRaw pass.
+type conditionalInner interface {
+	Inner() beat.Processor
+	Condition() conditions.Condition
+}
+
+// processorEntry holds a classified beat.Processor for use in ConsumeLogs.
+type processorEntry struct {
+	// proc is the full (possibly condition-wrapped) processor. Used for the
+	// legacy beat.Event round-trip path.
+	proc beat.Processor
+
+	// enricher is non-nil when the inner processor implements PdataEnricher,
+	// enabling the native pdata path (no beat.Event round-trip).
+	enricher processors.PdataEnricher
+
+	// condition is non-nil when proc is a WhenProcessor (or
+	// ClosingWhenProcessor) wrapping a PdataEnricher. The condition is
+	// evaluated against the live pdata body via pdataValuesMap so that no
+	// AsRaw deserialization is needed.
+	condition conditions.Condition
+}
+
 type beatProcessor struct {
-	logger     *zap.Logger
-	processors []beat.Processor
+	logger      *zap.Logger
+	entries     []processorEntry
+	forceLegacy bool
 }
 
 func newBeatProcessor(set processor.Settings, cfg *Config) (*beatProcessor, error) {
 	bp := &beatProcessor{
-		logger:     set.Logger,
-		processors: []beat.Processor{},
+		logger:      set.Logger,
+		forceLegacy: cfg.ForceLegacy,
 	}
 
 	logpLogger, err := logp.ConfigureWithCoreLocal(logp.Config{}, set.Logger.Core())
@@ -45,17 +74,38 @@ func newBeatProcessor(set processor.Settings, cfg *Config) (*beatProcessor, erro
 	}
 
 	for _, processorNameAndConfig := range cfg.Processors {
-		processor, err := createProcessor(processorNameAndConfig, logpLogger)
+		proc, err := createProcessor(processorNameAndConfig, logpLogger)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create processor: %w", err)
 		}
-		if processor != nil {
-			bp.processors = append(bp.processors, processor)
-			bp.logger.Info("Configured Beat processor", zap.String("processor_name", processor.String()))
+		if proc == nil {
+			continue
 		}
+		bp.logger.Info("Configured Beat processor", zap.String("processor_name", proc.String()))
+		bp.entries = append(bp.entries, classifyProcessor(proc))
 	}
 
 	return bp, nil
+}
+
+// classifyProcessor inspects proc and returns a processorEntry with the native
+// enricher fields populated when possible.
+func classifyProcessor(proc beat.Processor) processorEntry {
+	entry := processorEntry{proc: proc}
+
+	// Unwrap a WhenProcessor to reach the inner processor.
+	if ci, ok := proc.(conditionalInner); ok {
+		if e, ok := ci.Inner().(processors.PdataEnricher); ok {
+			entry.enricher = e
+			entry.condition = ci.Condition()
+		}
+		return entry
+	}
+
+	if e, ok := proc.(processors.PdataEnricher); ok {
+		entry.enricher = e
+	}
+	return entry
 }
 
 // createProcessor creates a Beat processor using the provided configuration.
@@ -122,32 +172,14 @@ func (p *beatProcessor) Shutdown(_ context.Context) error {
 }
 
 func (p *beatProcessor) ConsumeLogs(_ context.Context, logs plog.Logs) (plog.Logs, error) {
-	if len(p.processors) == 0 {
+	if len(p.entries) == 0 {
 		return logs, nil
 	}
 
 	for _, resourceLogs := range logs.ResourceLogs().All() {
 		for _, scopeLogs := range resourceLogs.ScopeLogs().All() {
 			for _, logRecord := range scopeLogs.LogRecords().All() {
-				beatEvent, err := unpackBeatEventFromOTelLogRecord(logRecord)
-				if err != nil {
-					p.logger.Error("error converting OTel log to Beat event", zap.Error(err))
-					continue
-				}
-
-				for _, processor := range p.processors {
-					processedEvent, err := processor.Run(beatEvent)
-					if err != nil {
-						p.logger.Error("error processing Beat event", zap.Error(err))
-						continue
-					}
-					beatEvent = processedEvent
-				}
-
-				packingError := packBeatEventIntoOTelLogRecord(beatEvent, logRecord)
-				if packingError != nil {
-					p.logger.Error("error converting processed Beat event to OTel log record", zap.Error(packingError))
-				}
+				p.processLogRecord(logRecord)
 			}
 		}
 	}
@@ -155,17 +187,129 @@ func (p *beatProcessor) ConsumeLogs(_ context.Context, logs plog.Logs) (plog.Log
 	return logs, nil
 }
 
-func unpackBeatEventFromOTelLogRecord(logRecord plog.LogRecord) (*beat.Event, error) {
-	beatEvent := &beat.Event{}
-	beatEvent.Timestamp = logRecord.Timestamp().AsTime()
+// processLogRecord enriches a single log record by running all configured
+// processors. Processors that implement processors.PdataEnricher are applied
+// via the native pdata path (pure pcommon.Map-to-pcommon.Map copies, no
+// beat.Event round-trip). All others fall back to the legacy beat.Event path.
+//
+// The lazy *beat.Event is created (via AsRaw) only when a legacy processor
+// actually needs it. After any native write to the pdata body the cached event
+// is invalidated so subsequent condition checks reflect the updated state.
+func (p *beatProcessor) processLogRecord(logRecord plog.LogRecord) {
+	var (
+		beatEvent   *beat.Event
+		dirtyFields bool // beat.Event.Fields was modified by a legacy processor
+	)
 
-	beatEvent.Meta = mapstr.M{}
+	for i := range p.entries {
+		entry := &p.entries[i]
 
-	beatEvent.Fields = logRecord.Body().Map().AsRaw()
+		if entry.enricher != nil && !p.forceLegacy {
+			if native := p.tryNativeEnrich(entry, logRecord); native {
+				// Native write succeeded; invalidate any cached beat.Event so
+				// subsequent conditions see the updated pdata body.
+				beatEvent = nil
+				dirtyFields = false
+				continue
+			}
+			// PdataEnricher signalled it needs deeper event inspection.
+			// Fall through to the legacy path.
+		}
 
-	return beatEvent, nil
+		// Legacy beat.Event path: create the event lazily from the current
+		// pdata body state (which may already include native-written fields).
+		if beatEvent == nil {
+			beatEvent = unpackBeatEventFromOTelLogRecord(logRecord)
+			dirtyFields = false
+		}
+
+		processedEvent, err := entry.proc.Run(beatEvent)
+		if err != nil {
+			p.logger.Error("error processing Beat event", zap.Error(err))
+			continue
+		}
+		if processedEvent == nil {
+			beatEvent = nil
+			dirtyFields = false
+			break
+		}
+		beatEvent = processedEvent
+		dirtyFields = true
+	}
+
+	// Write back only when the legacy path modified the event.
+	if dirtyFields && beatEvent != nil {
+		if err := packBeatEventIntoOTelLogRecord(beatEvent, logRecord); err != nil {
+			p.logger.Error("error converting processed Beat event to OTel log record", zap.Error(err))
+		}
+	}
+}
+
+// tryNativeEnrich attempts to apply entry's PdataEnricher directly to the
+// pdata log record body. Returns true when enrichment was applied (or skipped
+// due to a failed condition), and false when the enricher requires deeper body
+// inspection that only the beat.Event path can perform.
+func (p *beatProcessor) tryNativeEnrich(entry *processorEntry, logRecord plog.LogRecord) bool {
+	body := logRecord.Body().Map()
+
+	if entry.condition != nil {
+		// Evaluate the condition against the live pdata body without
+		// deserialising it. pdataValuesMap implements conditions.ValuesMap
+		// by reading pdata values lazily for only the fields the condition
+		// actually queries.
+		if !entry.condition.Check(pdataValuesMap{m: body}) {
+			return true // condition not met; enrichment skipped, no round-trip needed
+		}
+	}
+
+	keyExists := func(key string) bool {
+		_, ok := body.Get(key)
+		return ok
+	}
+	ok, err := entry.enricher.EnrichPdataMap(body, keyExists)
+	if err != nil {
+		p.logger.Error("error enriching pdata log record body", zap.Error(err))
+	}
+	return ok
+}
+
+func unpackBeatEventFromOTelLogRecord(logRecord plog.LogRecord) *beat.Event {
+	return &beat.Event{
+		Timestamp: logRecord.Timestamp().AsTime(),
+		Meta:      mapstr.M{},
+		Fields:    logRecord.Body().Map().AsRaw(),
+	}
 }
 
 func packBeatEventIntoOTelLogRecord(beatEvent *beat.Event, logRecord plog.LogRecord) error {
 	return otelmap.FromMapstr(logRecord.Body().Map(), beatEvent.Fields)
+}
+
+// pdataValuesMap implements conditions.ValuesMap over a pcommon.Map so that
+// conditions can be evaluated against a pdata log record body without
+// deserialising the entire body via AsRaw.
+//
+// GetValue supports dot-notation keys (e.g. "host.name") by recursively
+// descending into nested pcommon.Map values.
+type pdataValuesMap struct {
+	m pcommon.Map
+}
+
+// GetValue implements conditions.ValuesMap.
+func (v pdataValuesMap) GetValue(key string) (interface{}, error) {
+	head, tail, nested := strings.Cut(key, ".")
+
+	val, ok := v.m.Get(head)
+	if !ok {
+		return nil, fmt.Errorf("key not found: %s", key)
+	}
+
+	if !nested {
+		return val.AsRaw(), nil
+	}
+
+	if val.Type() != pcommon.ValueTypeMap {
+		return nil, fmt.Errorf("value at %q is not a map", head)
+	}
+	return pdataValuesMap{m: val.Map()}.GetValue(tail)
 }

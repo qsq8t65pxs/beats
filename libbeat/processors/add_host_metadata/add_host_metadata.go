@@ -26,9 +26,11 @@ import (
 	"github.com/elastic/elastic-agent-libs/monitoring"
 	"github.com/elastic/go-sysinfo"
 	"github.com/elastic/go-sysinfo/types"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
 	"github.com/elastic/beats/v7/libbeat/features"
+	"github.com/elastic/beats/v7/libbeat/otel/otelmap"
 	"github.com/elastic/beats/v7/libbeat/processors"
 	jsprocessor "github.com/elastic/beats/v7/libbeat/processors/script/javascript/module/processor/registry"
 	"github.com/elastic/beats/v7/libbeat/processors/util"
@@ -70,9 +72,22 @@ type hostMetadataCache struct {
 	data       mapstr.Pointer
 }
 
+// pdataHostMetadataCache holds a pre-converted pcommon.Map representation of
+// the host metadata. It is derived from hostMetadataCache on demand and
+// invalidated whenever the underlying mapstr.M cache is refreshed.
+type pdataHostMetadataCache struct {
+	sync.Mutex
+	lastUpdate time.Time
+	data       pcommon.Map
+	valid      bool
+}
+
 type addHostMetadata struct {
 	// One cache for standard hostname, one for FQDN
 	caches          [2]hostMetadataCache
+	// Parallel pdata caches that mirror caches above but store pcommon.Map so
+	// that EnrichPdataMap can copy fields without any mapstr.M translation.
+	pdataCaches     [2]pdataHostMetadataCache
 	geoData         mapstr.M
 	config          Config
 	logger          *logp.Logger
@@ -238,6 +253,70 @@ func (p *addHostMetadata) fetchData(useFQDN bool) (mapstr.M, error) {
 	}
 
 	return data, nil
+}
+
+// EnrichPdataMap implements processors.PdataEnricher. It copies the cached
+// host enrichment fields directly into dst using pdata-to-pdata value copies
+// with no intermediate mapstr.M or Go map allocation in the hot path.
+//
+// When replace_fields=false the enrichment depends on existing host fields in
+// the target event. EnrichPdataMap cannot perform that check without deeper
+// inspection, so it returns (false, nil) to signal that the caller must fall
+// back to the standard beat.Event processing path.
+//
+// keyExists is unused: replace_fields=true (the default) always overwrites.
+func (p *addHostMetadata) EnrichPdataMap(dst pcommon.Map, _ func(key string) bool) (bool, error) {
+	if !p.config.ReplaceFields {
+		return false, nil
+	}
+	meta, err := p.loadPdataData(features.FQDN())
+	if err != nil {
+		return true, err
+	}
+	// Pure pdata-to-pdata copy: no mapstr.M, no type assertions, no interface
+	// boxing. Each value is copied directly from the cached pcommon.Map into dst.
+	meta.Range(func(k string, v pcommon.Value) bool {
+		v.CopyTo(dst.PutEmpty(k))
+		return true
+	})
+	return true, nil
+}
+
+// loadPdataData returns the cached pcommon.Map of host metadata for the given
+// FQDN setting, rebuilding it from the underlying mapstr.M cache when stale.
+// The rebuild (cold path) calls FromMapstr once; all subsequent hot-path calls
+// just return the cached pcommon.Map pointer.
+func (p *addHostMetadata) loadPdataData(useFQDN bool) (pcommon.Map, error) {
+	idx := 0
+	if useFQDN {
+		idx = 1
+	}
+	c := &p.pdataCaches[idx]
+	c.Lock()
+	defer c.Unlock()
+
+	if c.valid && !timestampExpired(c.lastUpdate, p.config.CacheTTL) {
+		return c.data, nil
+	}
+
+	// Cold path: rebuild from the mapstr.M cache. FromMapstr is called once
+	// per TTL period (default 5 min), not per log record.
+	mapstrData, err := p.loadData(useFQDN)
+	if err != nil {
+		return pcommon.Map{}, fmt.Errorf("loading host data for pdata cache: %w", err)
+	}
+	merged := mapstrData.Clone()
+	if len(p.geoData) > 0 {
+		merged.DeepUpdate(p.geoData.Clone())
+	}
+	newMap := pcommon.NewMap()
+	if err := otelmap.FromMapstr(newMap, merged); err != nil {
+		return pcommon.Map{}, fmt.Errorf("converting host metadata to pdata: %w", err)
+	}
+	c.data = newMap
+	c.valid = true
+	c.lastUpdate = time.Now()
+	return c.data, nil
 }
 
 func (p *addHostMetadata) String() string {

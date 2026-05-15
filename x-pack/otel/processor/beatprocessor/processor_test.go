@@ -10,11 +10,14 @@ import (
 	"testing"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/conditions"
+	"github.com/elastic/elastic-agent-libs/config"
 	"github.com/elastic/elastic-agent-libs/logp"
 	"github.com/elastic/elastic-agent-libs/mapstr"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.uber.org/zap"
 )
@@ -23,13 +26,13 @@ func TestConsumeLogs(t *testing.T) {
 	// Arrange
 	beatProcessor := &beatProcessor{
 		logger: zap.NewNop(),
-		processors: []beat.Processor{
-			mockProcessor{
+		entries: []processorEntry{
+			classifyProcessor(mockProcessor{
 				runFunc: func(event *beat.Event) (*beat.Event, error) {
 					event.Fields["host"] = mapstr.M{"name": "test-host"}
 					return event, nil
 				},
-			},
+			}),
 		},
 	}
 
@@ -225,6 +228,184 @@ func TestCreateProcessor(t *testing.T) {
 		}, testLogger())
 		require.Error(t, err)
 	})
+}
+
+// TestNativeEnrichmentPath verifies that PdataEnricher processors enrich the
+// pdata body directly without a full beat.Event round-trip, and that processors
+// using conditions are correctly evaluated against the live pdata body.
+func TestNativeEnrichmentPath(t *testing.T) {
+	t.Run("PdataEnricher processor enriches body directly", func(t *testing.T) {
+		proc := &beatProcessor{
+			logger: zap.NewNop(),
+			entries: []processorEntry{
+				classifyProcessor(mockMetadataProcessor{
+					meta: mapstr.M{"enriched": "yes"},
+				}),
+			},
+		}
+
+		logs := plog.NewLogs()
+		lr := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.Body().SetEmptyMap()
+		lr.Body().Map().PutStr("message", "hello")
+
+		out, err := proc.ConsumeLogs(context.Background(), logs)
+		require.NoError(t, err)
+
+		body := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Map()
+		v, ok := body.Get("enriched")
+		assert.True(t, ok)
+		assert.Equal(t, "yes", v.Str())
+		// Original field must be preserved.
+		msg, ok := body.Get("message")
+		assert.True(t, ok)
+		assert.Equal(t, "hello", msg.Str())
+	})
+
+	t.Run("PdataEnricher with nil meta is a no-op", func(t *testing.T) {
+		proc := &beatProcessor{
+			logger: zap.NewNop(),
+			entries: []processorEntry{
+				classifyProcessor(mockMetadataProcessor{meta: nil}),
+			},
+		}
+
+		logs := plog.NewLogs()
+		lr := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.Body().SetEmptyMap()
+		lr.Body().Map().PutStr("message", "hello")
+
+		_, err := proc.ConsumeLogs(context.Background(), logs)
+		require.NoError(t, err)
+	})
+
+	t.Run("condition evaluated against pdata body skips enrichment when not met", func(t *testing.T) {
+		inner := mockMetadataProcessor{meta: mapstr.M{"enriched": "yes"}}
+		mp, cond := makeConditionalEntry(t, inner, map[string]any{
+			"contains": map[string]any{"tags": "wanted"},
+		})
+		proc := &beatProcessor{
+			logger:  zap.NewNop(),
+			entries: []processorEntry{mp},
+		}
+		_ = cond
+
+		logs := plog.NewLogs()
+		lr := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.Body().SetEmptyMap()
+		lr.Body().Map().PutStr("message", "hello")
+		// No "tags" field; condition should fail → enrichment skipped.
+
+		out, err := proc.ConsumeLogs(context.Background(), logs)
+		require.NoError(t, err)
+		body := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Map()
+		_, ok := body.Get("enriched")
+		assert.False(t, ok, "enriched field should be absent when condition is not met")
+	})
+
+	t.Run("condition evaluated against pdata body applies enrichment when met", func(t *testing.T) {
+		inner := mockMetadataProcessor{meta: mapstr.M{"enriched": "yes"}}
+		mp, _ := makeConditionalEntry(t, inner, map[string]any{
+			"contains": map[string]any{"tags": "wanted"},
+		})
+		proc := &beatProcessor{
+			logger:  zap.NewNop(),
+			entries: []processorEntry{mp},
+		}
+
+		logs := plog.NewLogs()
+		lr := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.Body().SetEmptyMap()
+		lr.Body().Map().PutStr("message", "hello")
+		lr.Body().Map().FromRaw(map[string]any{
+			"message": "hello",
+			"tags":    []any{"wanted"},
+		})
+
+		out, err := proc.ConsumeLogs(context.Background(), logs)
+		require.NoError(t, err)
+		body := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Map()
+		v, ok := body.Get("enriched")
+		assert.True(t, ok, "enriched field should be present when condition is met")
+		assert.Equal(t, "yes", v.Str())
+	})
+}
+
+func TestPdataValuesMap(t *testing.T) {
+	m := pcommon.NewMap()
+	m.PutStr("flat", "value")
+	nested := m.PutEmptyMap("parent")
+	nested.PutStr("child", "nested-value")
+
+	v := pdataValuesMap{m: m}
+
+	t.Run("flat key", func(t *testing.T) {
+		got, err := v.GetValue("flat")
+		require.NoError(t, err)
+		assert.Equal(t, "value", got)
+	})
+
+	t.Run("dot-notation nested key", func(t *testing.T) {
+		got, err := v.GetValue("parent.child")
+		require.NoError(t, err)
+		assert.Equal(t, "nested-value", got)
+	})
+
+	t.Run("missing key returns error", func(t *testing.T) {
+		_, err := v.GetValue("missing")
+		assert.Error(t, err)
+	})
+
+	t.Run("dot-notation on non-map returns error", func(t *testing.T) {
+		_, err := v.GetValue("flat.subkey")
+		assert.Error(t, err)
+	})
+}
+
+// makeConditionalEntry builds a processorEntry whose enricher is the given
+// mockMetadataProcessor and whose condition is parsed from condConfig.
+func makeConditionalEntry(t *testing.T, inner mockMetadataProcessor, condConfig map[string]any) (processorEntry, conditions.Condition) {
+	t.Helper()
+	cfg, err := config.NewConfigFrom(condConfig)
+	require.NoError(t, err)
+	var cc conditions.Config
+	require.NoError(t, cfg.Unpack(&cc))
+	cond, err := conditions.NewCondition(&cc, logp.NewNopLogger())
+	require.NoError(t, err)
+	return processorEntry{
+		proc:      inner,
+		enricher:  inner,
+		condition: cond,
+	}, cond
+}
+
+// mockMetadataProcessor implements both beat.Processor and PdataEnricher.
+// When meta is nil EnrichPdataMap is a no-op (nothing to enrich).
+type mockMetadataProcessor struct {
+	meta mapstr.M
+}
+
+func (m mockMetadataProcessor) Run(event *beat.Event) (*beat.Event, error) {
+	if m.meta != nil {
+		event.Fields.DeepUpdate(m.meta)
+	}
+	return event, nil
+}
+
+func (m mockMetadataProcessor) String() string { return "mockMetadataProcessor" }
+
+func (m mockMetadataProcessor) EnrichPdataMap(dst pcommon.Map, _ func(string) bool) (bool, error) {
+	if m.meta == nil {
+		return true, nil
+	}
+	for k, v := range m.meta {
+		tmp := pcommon.NewValueEmpty()
+		if err := tmp.FromRaw(v); err != nil {
+			return true, err
+		}
+		tmp.CopyTo(dst.PutEmpty(k))
+	}
+	return true, nil
 }
 
 func testLogger() *logp.Logger {

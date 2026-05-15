@@ -70,6 +70,12 @@ func NewConditionRule(
 	return &WhenProcessor{cond, p}, nil
 }
 
+// Inner returns the underlying beat.Processor wrapped by this WhenProcessor.
+func (r *WhenProcessor) Inner() beat.Processor { return r.p }
+
+// Condition returns the condition that gates execution of this WhenProcessor.
+func (r *WhenProcessor) Condition() conditions.Condition { return r.condition }
+
 // Run executes this WhenProcessor.
 func (r *WhenProcessor) Run(event *beat.Event) (*beat.Event, error) {
 	if !(r.condition).Check(event) {
@@ -100,6 +106,12 @@ func (r *WhenProcessor) String() string {
 type ClosingWhenProcessor struct {
 	WhenProcessor
 }
+
+// Inner returns the underlying beat.Processor wrapped by this ClosingWhenProcessor.
+func (cwp *ClosingWhenProcessor) Inner() beat.Processor { return cwp.WhenProcessor.p }
+
+// Condition returns the condition that gates execution of this ClosingWhenProcessor.
+func (cwp *ClosingWhenProcessor) Condition() conditions.Condition { return cwp.WhenProcessor.condition }
 
 func (cwp *ClosingWhenProcessor) Close() error {
 	return Close(cwp.p)

@@ -138,6 +138,7 @@ func getComponent() (otelcol.Factories, error) {
 		elasticsearchexporter.NewFactory(),
 		logstashexporter.NewFactory(),
 		kafkaexporter.NewFactory(),
+		NewLogsinkFactory(),
 	)
 	if err != nil {
 		return otelcol.Factories{}, nil //nolint:nilerr //ignoring this error
