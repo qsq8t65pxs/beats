@@ -20,8 +20,13 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"os"
+	"sync/atomic"
+
+	"go.opentelemetry.io/collector/pdata/plog"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/otel/otelctx"
 	"github.com/elastic/beats/v7/libbeat/otel/otelconsumer"
 	"github.com/elastic/beats/v7/libbeat/outputs"
 	"github.com/elastic/beats/v7/libbeat/publisher"
@@ -141,4 +146,79 @@ func (c *otelOutputController) waitClose(ctx context.Context, _ bool) error {
 
 func (c *otelOutputController) queueProducer(config queue.ProducerConfig) queue.Producer[publisher.Event] {
 	return c.queue.Producer(config)
+}
+
+// directOutputController bypasses the memqueue entirely. Each call to
+// queueProducer returns a directProducer that converts events to plog.Logs
+// and calls the OTel nextConsumer inline, with no goroutine handoffs.
+type directOutputController struct {
+	beatInfo     beat.Info
+	log          *logp.Logger
+	isRecvTest   bool
+}
+
+func newDirectOutputController(beatInfo beat.Info) *directOutputController {
+	return &directOutputController{
+		beatInfo:   beatInfo,
+		log:        beatInfo.Logger.Named("direct_otel_output"),
+		isRecvTest: os.Getenv("OTELCONSUMER_RECEIVERTEST") == "1",
+	}
+}
+
+func (c *directOutputController) queueProducer(config queue.ProducerConfig) queue.Producer[publisher.Event] {
+	return &directProducer{
+		beatInfo:   c.beatInfo,
+		log:        c.log,
+		isRecvTest: c.isRecvTest,
+		ack:        config.ACK,
+	}
+}
+
+func (c *directOutputController) waitClose(_ context.Context, _ bool) error {
+	return nil
+}
+
+// directProducer implements queue.Producer[publisher.Event]. Each Publish call
+// converts the event to a one-record plog.Logs and forwards it directly to the
+// OTel nextConsumer, skipping the memqueue, eventConsumer, and worker goroutines.
+type directProducer struct {
+	beatInfo   beat.Info
+	log        *logp.Logger
+	isRecvTest bool
+	ack        func(int)
+	closed     atomic.Bool
+}
+
+func (p *directProducer) Publish(event publisher.Event) (queue.EntryID, bool) {
+	if p.closed.Load() {
+		return 0, false
+	}
+
+	pLogs := plog.NewLogs()
+	rl := pLogs.ResourceLogs().AppendEmpty()
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().Attributes().PutStr("elastic.mapping.mode", "bodymap")
+	lr := sl.LogRecords().AppendEmpty()
+
+	if err := otelconsumer.FillLogRecordFromEvent(lr, event, p.beatInfo, p.log, p.isRecvTest); err != nil {
+		p.log.Errorf("error converting event to log record: %v", err)
+	}
+
+	ctx := otelctx.NewConsumerContext(context.Background(), p.beatInfo)
+	if err := p.beatInfo.LogConsumer.ConsumeLogs(ctx, pLogs); err != nil {
+		return 0, false
+	}
+
+	if p.ack != nil {
+		p.ack(1)
+	}
+	return 0, true
+}
+
+func (p *directProducer) TryPublish(event publisher.Event) (queue.EntryID, bool) {
+	return p.Publish(event)
+}
+
+func (p *directProducer) Close() {
+	p.closed.Store(true)
 }

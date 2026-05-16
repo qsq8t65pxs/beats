@@ -179,6 +179,11 @@ func (out *otelConsumer) String() string {
 	return "otelconsumer"
 }
 
+// FillLogRecordFromEvent converts a single publisher.Event into a plog.LogRecord.
+func FillLogRecordFromEvent(logRecord plog.LogRecord, event publisher.Event, beatInfo beat.Info, log *logp.Logger, isReceiverTest bool) error {
+	return fillLogRecordFromEvent(logRecord, event, beatInfo, log, isReceiverTest)
+}
+
 func fillLogRecordFromEvent(logRecord plog.LogRecord, event publisher.Event, beatInfo beat.Info, log *logp.Logger, isReceiverTest bool) error {
 	beatEvent := prepareLogRecordFromEvent(logRecord, event, log, isReceiverTest)
 	return encodeLogRecordBody(logRecord, beatEvent, event.Content.Timestamp, event.Content.Meta, beatInfo)

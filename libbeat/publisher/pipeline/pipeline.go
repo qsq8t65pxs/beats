@@ -202,6 +202,15 @@ func NewForReceiver(
 		processors:       settings.Processors,
 	}
 
+	// When a LogConsumer is present the beat is running inside an OTel
+	// receiver. Use the direct output controller that bypasses the memqueue
+	// and calls ConsumeLogs inline, eliminating the queue, eventConsumer, and
+	// worker goroutines from the hot path.
+	if beatInfo.LogConsumer != nil {
+		p.outputController = newDirectOutputController(beatInfo)
+		return p, nil
+	}
+
 	// Convert the raw queue config to a parsed Settings object that will
 	// be used during queue creation. This lets us fail immediately on startup
 	// if there's a configuration problem.
